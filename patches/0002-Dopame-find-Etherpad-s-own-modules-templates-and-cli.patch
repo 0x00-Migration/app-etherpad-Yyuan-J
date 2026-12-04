@@ -1,0 +1,89 @@
+From abc209c109c3a6abad3cc03a71a4690b36e6ad3c Mon Sep 17 00:00:00 2001
+From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:17:11 +0800
+Subject: [PATCH] Dopame: find Etherpad's own modules, templates and client
+ code in src/ without a node_modules link
+
+---
+ src/node/eejs/index.ts                 |  5 +++++
+ src/node/hooks/express/specialpages.ts | 10 ++++++++--
+ src/static/js/pluginfw/plugins.ts      | 12 +++++++++---
+ 3 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/src/node/eejs/index.ts b/src/node/eejs/index.ts
+index 85de034..0416387 100644
+--- a/src/node/eejs/index.ts
++++ b/src/node/eejs/index.ts
+@@ -92,6 +92,11 @@ exports.require = (name:string, args:{
+     paths.push(pluginInstallPath)
+   }
+ 
++  // Dopame OS: no node_modules/ep_etherpad-lite link in the package, so Etherpad's own
++  // templates ("ep_etherpad-lite/templates/pad.html") are looked up in src/ directly.
++  if (name.startsWith('ep_etherpad-lite/')) {
++    name = path.join(settings.root, 'src', name.slice('ep_etherpad-lite/'.length));
++  }
+   const ejspath = resolve.sync(name, {paths, basedir, extensions: ['.html', '.ejs']});
+ 
+   args.e = exports;
+diff --git a/src/node/hooks/express/specialpages.ts b/src/node/hooks/express/specialpages.ts
+index ca5e6e6..f0e2ba8 100644
+--- a/src/node/hooks/express/specialpages.ts
++++ b/src/node/hooks/express/specialpages.ts
+@@ -133,7 +133,10 @@ const convertTypescript = (content: string) => {
+     },
+     alias:{
+       "ep_etherpad-lite/static/js/browser": 'ep_etherpad-lite/static/js/vendors/browser',
+-      "ep_etherpad-lite/static/js/nice-select": 'ep_etherpad-lite/static/js/vendors/nice-select'
++      "ep_etherpad-lite/static/js/nice-select": 'ep_etherpad-lite/static/js/vendors/nice-select',
++      // Dopame OS: no node_modules/ep_etherpad-lite link in the package; Etherpad's own
++      // client modules are in src/.
++      "ep_etherpad-lite": path.join(settings.root, 'src')
+     },
+     bundle: true, // Bundle the files together
+     minify: process.env.NODE_ENV === "production", // Minify the output
+@@ -299,7 +302,10 @@ const convertTypescriptWatched = (content: string, cb: (output:string, hash: str
+     },
+     alias:{
+       "ep_etherpad-lite/static/js/browser": 'ep_etherpad-lite/static/js/vendors/browser',
+-      "ep_etherpad-lite/static/js/nice-select": 'ep_etherpad-lite/static/js/vendors/nice-select'
++      "ep_etherpad-lite/static/js/nice-select": 'ep_etherpad-lite/static/js/vendors/nice-select',
++      // Dopame OS: no node_modules/ep_etherpad-lite link in the package; Etherpad's own
++      // client modules are in src/.
++      "ep_etherpad-lite": path.join(settings.root, 'src')
+     },
+     bundle: true, // Bundle the files together
+     minify: process.env.NODE_ENV === "production", // Minify the output
+diff --git a/src/static/js/pluginfw/plugins.ts b/src/static/js/pluginfw/plugins.ts
+index ab5d288..e7ff476 100644
+--- a/src/static/js/pluginfw/plugins.ts
++++ b/src/static/js/pluginfw/plugins.ts
+@@ -110,8 +110,12 @@ exports.pathNormalization = (part, hookFnName, hookName) => {
+   // If there is a single colon assume it's 'filename:funcname' not 'C:\\filename'.
+   const functionName = (tmp.length > 1 ? tmp.pop() : null) || hookName;
+   const moduleName = tmp.join(':') || part.plugin;
+-  const packageDir = path.dirname(defs.plugins[part.plugin].package.path);
+-  const fileName = path.join(packageDir, moduleName);
++  const pkg = defs.plugins[part.plugin].package;
++  // Dopame OS: "<package name>/<file>" is a file of the package itself, under its real
++  // folder (src/ for ep_etherpad-lite, which has no node_modules link in the package).
++  const fileName = moduleName.startsWith(`${pkg.name}/`) && pkg.realPath
++    ? path.join(pkg.realPath, moduleName.slice(pkg.name.length + 1))
++    : path.join(path.dirname(pkg.path), moduleName);
+   return `${fileName}:${functionName}`;
+ };
+ 
+@@ -153,7 +157,9 @@ exports.getPackages = async () => {
+   newDependencies['ep_etherpad-lite'] = {
+     name: 'ep_etherpad-lite',
+     version: getEpVersion(),
+-    path: path.join(settings.root, 'node_modules/ep_etherpad-lite'),
++    // Dopame OS: the package has no node_modules/ep_etherpad-lite link (it would point
++    // outside the package); Etherpad's own files are in src/.
++    path: path.join(settings.root, 'src'),
+     realPath: path.join(settings.root, 'src'),
+   };
+ 
+-- 
+2.55.0.windows.3
+

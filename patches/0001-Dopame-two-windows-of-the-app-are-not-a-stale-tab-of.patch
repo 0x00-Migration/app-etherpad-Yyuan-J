@@ -1,0 +1,33 @@
+From 0af8a5470bd641a2f9bb4633d8054e7942280e0d Mon Sep 17 00:00:00 2001
+From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:03:16 +0800
+Subject: [PATCH] Dopame: two windows of the app are not a stale tab of the
+ same author
+
+---
+ src/node/handler/PadMessageHandler.ts | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/node/handler/PadMessageHandler.ts b/src/node/handler/PadMessageHandler.ts
+index 85da21e..2a51d92 100644
+--- a/src/node/handler/PadMessageHandler.ts
++++ b/src/node/handler/PadMessageHandler.ts
+@@ -1372,7 +1372,14 @@ const handleClientReady = async (
+       // the parent's author by design, so they neither kick same-author
+       // sockets nor get kicked by them. Only non-embedded same-author
+       // duplicates (real stale tabs) hit the kick path.
+-      if (sinfo && sinfo.author === sessionInfo.author && !sinfo.embed) {
++      // Dopame OS: all windows of an app share one cookie store, so every window is the
++      // same author. The runtime marks each request with the window it comes from
++      // (`acde-window`); a same-author socket from another window is that person's other
++      // window, not a stale tab, and keeps its connection.
++      const windowOf = (s: any) => s?.handshake?.headers?.['acde-window'];
++      const otherWindow = windowOf(otherSocket) != null && windowOf(socket) != null &&
++          windowOf(otherSocket) !== windowOf(socket);
++      if (sinfo && sinfo.author === sessionInfo.author && !sinfo.embed && !otherWindow) {
+         // fix user's counter, works on page refresh or if user closes browser window and then rejoins
+         sessioninfos[otherSocket.id] = {};
+         otherSocket.leave(ctx.padId);
+-- 
+2.55.0.windows.3
+

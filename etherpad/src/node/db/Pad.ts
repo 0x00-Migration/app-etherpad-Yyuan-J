@@ -1,0 +1,859 @@
+"use strict";
+var __create = Object.create;
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
+var import_AttributeMap = __toESM(require("../../static/js/AttributeMap"));
+var import_Changeset = require("../../static/js/Changeset");
+var import_ChatMessage = __toESM(require("../../static/js/ChatMessage"));
+var import_AttributePool = __toESM(require("../../static/js/AttributePool"));
+var import_Settings = __toESM(require("../utils/Settings"));
+var import_ReadOnlyManager = __toESM(require("./ReadOnlyManager"));
+var import_randomstring = __toESM(require("../utils/randomstring"));
+var import_SystemAuthor = require("../utils/SystemAuthor");
+var import_pad_utils = __toESM(require("../../static/js/pad_utils"));
+var import_SmartOpAssembler = require("../../static/js/SmartOpAssembler");
+var import_Op = __toESM(require("../../static/js/Op"));
+var import_async = require("async");
+var import_log4js = __toESM(require("log4js"));
+const Stream = require("../utils/Stream");
+const assert = require("assert").strict;
+const db = require("./DB");
+const authorManager = require("./AuthorManager");
+const padDeletionManager = require("./PadDeletionManager");
+const padManager = require("./PadManager");
+const padMessageHandler = require("../handler/PadMessageHandler");
+const groupManager = require("./GroupManager");
+const CustomError = require("../utils/customError");
+const hooks = require("../../static/js/pluginfw/hooks");
+const logger = import_log4js.default.getLogger("pad");
+const addErrorContext = /* @__PURE__ */ __name((err, context) => {
+  const oldMessage = err.message;
+  err.message = `${context} ${oldMessage}`;
+  if (oldMessage && typeof err.stack === "string" && err.stack.includes(oldMessage)) {
+    err.stack = err.stack.replace(oldMessage, err.message);
+  }
+  return err;
+}, "addErrorContext");
+const PLUGIN_KEY_RE = /^ep_[a-z0-9_]+$/;
+const PLUGIN_KEY_MAX_BYTES = 64 * 1024;
+const PLUGIN_TOTAL_MAX_BYTES = 256 * 1024;
+const validatePluginValue = /* @__PURE__ */ __name((key, value, maxBytes) => {
+  let serialized;
+  try {
+    serialized = JSON.stringify(value);
+  } catch (e) {
+    return { ok: false, reason: `JSON.stringify failed: ${e && e.message || e}` };
+  }
+  if (serialized === void 0) {
+    return { ok: false, reason: "value is not JSON-serializable (function/undefined)" };
+  }
+  const bytes = Buffer.byteLength(serialized, "utf8");
+  if (bytes > maxBytes) {
+    return { ok: false, reason: `serialized size ${bytes}B exceeds per-key cap ${maxBytes}B` };
+  }
+  return { ok: true, bytes };
+}, "validatePluginValue");
+exports.cleanText = (txt) => txt.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\t/g, "        ");
+class Pad {
+  static {
+    __name(this, "Pad");
+  }
+  /**
+   * Stable author id used to attribute inserts coming from internal callers
+   * (HTTP API setText/appendText with no authorId, plugins like ep_post_data,
+   * server-side import flows). Without ANY author attribute, pad.atext.text
+   * and pad.atext.attribs drift out of sync — clients then fail
+   * setDocAText reconciliation in ace2_inner.ts when loading the pad. Using
+   * a fixed system author keeps the AText well-formed without requiring
+   * every plugin to allocate its own author up-front.
+   *
+   * Kept as a static for plugin compatibility; the canonical definition (and
+   * the one modules with a circular dependency on Pad must use) lives in
+   * ../utils/SystemAuthor.
+   */
+  static SYSTEM_AUTHOR_ID = import_SystemAuthor.SYSTEM_AUTHOR_ID;
+  /**
+   * Validate that every `+` (insert) op in `aChangeset` carries an
+   * `author` attribute that resolves through `pool`. Callers that have
+   * already rebased onto pad.pool pass the post-rebase changeset, so
+   * we accept the pad's own pool here.
+   *
+   * Throws an Error if any insert op is missing an author attribute,
+   * carries an empty author, or references an attribute number that
+   * is not present in the pool.
+   *
+   * Tolerates `=` and `-` ops with empty attribs (those are the
+   * canonical form for keeps/deletes that don't change attribution).
+   * Also tolerates pure-newline `+` ops: the client's line assembler
+   * handles those regardless of attribs, and the API restoreRevision
+   * path emits them at line boundaries.
+   */
+  static _assertInsertOpsCarryAuthor(aChangeset, pool) {
+    let unpacked;
+    try {
+      unpacked = (0, import_Changeset.unpack)(aChangeset);
+    } catch (e) {
+      throw e;
+    }
+    for (const op of (0, import_Changeset.deserializeOps)(unpacked.ops)) {
+      if (op.opcode !== "+") continue;
+      if (op.lines > 0 && op.chars === op.lines) continue;
+      if (!op.attribs) {
+        throw new Error(
+          `insert op without an author attribute (empty attribs): ${aChangeset}`
+        );
+      }
+      let authorIdSeen;
+      try {
+        authorIdSeen = import_AttributeMap.default.fromString(op.attribs, pool).get("author");
+      } catch (e) {
+        throw new Error(
+          `insert op references an attribute number not present in the pool: ${aChangeset} (${e && e.message || e})`
+        );
+      }
+      if (!authorIdSeen) {
+        throw new Error(
+          "insert op without an author attribute: " + aChangeset
+        );
+      }
+    }
+  }
+  db;
+  atext;
+  pool;
+  head;
+  chatHead;
+  publicStatus;
+  id;
+  savedRevisions;
+  padSettings;
+  /**
+   * @param id
+   * @param [database] - Database object to access this pad's records (and only this pad's records;
+   *     the shared global Etherpad database object is still used for all other pad accesses, such
+   *     as copying the pad). Defaults to the shared global Etherpad database object. This parameter
+   *     can be used to shard pad storage across multiple database backends, to put each pad in its
+   *     own database table, or to validate imported pad data before it is written to the database.
+   */
+  constructor(id, database = db) {
+    this.db = database;
+    this.atext = (0, import_Changeset.makeAText)("\n");
+    this.pool = new import_AttributePool.default();
+    this.head = -1;
+    this.chatHead = -1;
+    this.publicStatus = false;
+    this.id = id;
+    this.savedRevisions = [];
+    this.padSettings = Pad.normalizePadSettings();
+  }
+  static normalizePadSettings(rawPadSettings = {}) {
+    const rawView = rawPadSettings.view ?? {};
+    const result = {
+      enforceSettings: !!rawPadSettings.enforceSettings,
+      showChat: rawPadSettings.showChat == null ? import_Settings.default.padOptions.showChat !== false : !!rawPadSettings.showChat,
+      alwaysShowChat: !!rawPadSettings.alwaysShowChat,
+      chatAndUsers: !!rawPadSettings.chatAndUsers,
+      // Default to null (not 'en') so the client's l10n auto-detect chain
+      // (cookie -> navigator.language -> 'en' fallback) runs. Hardcoding 'en'
+      // forces English on every pad regardless of the browser's Accept-Language
+      // and broke #7586 (German system saw English pad UI in v2.7.0).
+      lang: typeof rawPadSettings.lang === "string" ? rawPadSettings.lang : null,
+      view: {
+        showAuthorColors: rawView.showAuthorColors == null ? true : !!rawView.showAuthorColors,
+        showLineNumbers: rawView.showLineNumbers == null ? import_Settings.default.padOptions.showLineNumbers !== false : !!rawView.showLineNumbers,
+        rtlIsTrue: !!rawView.rtlIsTrue,
+        padFontFamily: typeof rawView.padFontFamily === "string" ? rawView.padFontFamily : "",
+        fadeInactiveAuthorColors: rawView.fadeInactiveAuthorColors == null ? import_Settings.default.padOptions.fadeInactiveAuthorColors !== false : !!rawView.fadeInactiveAuthorColors
+      }
+    };
+    if (import_Settings.default.enablePluginPadOptions) {
+      let totalBytes = 0;
+      for (const [k, v] of Object.entries(rawPadSettings)) {
+        if (!PLUGIN_KEY_RE.test(k)) continue;
+        const check = validatePluginValue(k, v, PLUGIN_KEY_MAX_BYTES);
+        if (!check.ok) {
+          console.warn(`[normalizePadSettings] dropping ${k}: ${check.reason}`);
+          continue;
+        }
+        if (totalBytes + check.bytes > PLUGIN_TOTAL_MAX_BYTES) {
+          console.warn(
+            `[normalizePadSettings] dropping ${k}: combined ep_* size would exceed cap ${PLUGIN_TOTAL_MAX_BYTES}B`
+          );
+          continue;
+        }
+        totalBytes += check.bytes;
+        result[k] = v;
+      }
+    }
+    return result;
+  }
+  apool() {
+    return this.pool;
+  }
+  getHeadRevisionNumber() {
+    return this.head;
+  }
+  getSavedRevisionsNumber() {
+    return this.savedRevisions.length;
+  }
+  getSavedRevisionsList() {
+    const savedRev = this.savedRevisions.map((rev) => rev.revNum);
+    savedRev.sort((a, b) => a - b);
+    return savedRev;
+  }
+  getPublicStatus() {
+    return this.publicStatus;
+  }
+  getPadSettings() {
+    return Pad.normalizePadSettings(this.padSettings);
+  }
+  setPadSettings(rawPadSettings) {
+    const nextPadSettings = {
+      ...this.getPadSettings(),
+      ...rawPadSettings,
+      view: {
+        ...this.getPadSettings().view,
+        ...rawPadSettings?.view ?? {}
+      }
+    };
+    this.padSettings = Pad.normalizePadSettings(nextPadSettings);
+  }
+  /**
+   * Appends a new revision
+   * @param {Object} aChangeset The changeset to append to the pad
+   * @param {String} authorId The id of the author
+   * @return {Promise<number|string>}
+   */
+  async appendRevision(aChangeset, authorId = "") {
+    Pad._assertInsertOpsCarryAuthor(aChangeset, this.pool);
+    const newAText = (0, import_Changeset.applyToAText)(aChangeset, this.atext, this.pool);
+    if (newAText.text === this.atext.text && newAText.attribs === this.atext.attribs && this.head !== -1) {
+      return this.head;
+    }
+    const prevHead = this.head;
+    const prevAText = { text: this.atext.text, attribs: this.atext.attribs };
+    (0, import_Changeset.copyAText)(newAText, this.atext);
+    const newRev = ++this.head;
+    if (authorId !== "") this.pool.putAttrib(["author", authorId]);
+    const hook = this.head === 0 ? "padCreate" : "padUpdate";
+    const storageWrites = Promise.all([
+      // @ts-ignore
+      this.db.set(`pad:${this.id}:revs:${newRev}`, {
+        changeset: aChangeset,
+        meta: {
+          author: authorId,
+          timestamp: Date.now(),
+          ...newRev === this.getKeyRevisionNumber(newRev) ? {
+            pool: this.pool,
+            atext: this.atext
+          } : {}
+        }
+      }),
+      this.saveToDatabase()
+    ]);
+    const sideEffects = Promise.all([
+      authorId && authorManager.addPad(authorId, this.id),
+      hooks.aCallAll(hook, {
+        pad: this,
+        padId: this.id,
+        authorId,
+        get author() {
+          import_pad_utils.default.warnDeprecated(`${hook} hook author context is deprecated; use authorId instead`);
+          return this.authorId;
+        },
+        set author(authorId2) {
+          import_pad_utils.default.warnDeprecated(`${hook} hook author context is deprecated; use authorId instead`);
+          this.authorId = authorId2;
+        },
+        ...this.head === 0 ? {} : {
+          revs: newRev,
+          changeset: aChangeset
+        }
+      })
+    ]);
+    sideEffects.catch(() => {
+    });
+    try {
+      await storageWrites;
+    } catch (err) {
+      await this._rollbackFailedRevision(newRev, prevHead, prevAText);
+      throw err;
+    }
+    await sideEffects;
+    return newRev;
+  }
+  /**
+   * Undoes the in-memory effects of a failed appendRevision and re-persists
+   * the pad record, so `head` never points at a revision that isn't stored.
+   *
+   * The attribute pool is deliberately not rolled back: pool entries are
+   * addressed by position, so removing one would invalidate the attribute
+   * numbers in every changeset already written. A pool author with no
+   * revisions is harmless -- pad.check() derives both sides of its author
+   * comparison from the pool, so they still agree.
+   */
+  async _rollbackFailedRevision(newRev, prevHead, prevAText) {
+    this.head = prevHead;
+    (0, import_Changeset.copyAText)(prevAText, this.atext);
+    try {
+      await this.saveToDatabase();
+    } catch (rollbackErr) {
+      logger.error(
+        `pad ${this.id}: revision ${newRev} failed to store AND the rollback of head to ${prevHead} failed. The pad record may claim a revision that does not exist; run a consistency check on it. Rollback error: ${rollbackErr.stack || rollbackErr}`
+      );
+    }
+  }
+  toJSON() {
+    const o = { ...this, pool: this.pool.toJsonable() };
+    delete o.db;
+    delete o.id;
+    return o;
+  }
+  // save all attributes to the database
+  async saveToDatabase() {
+    await this.db.set(`pad:${this.id}`, this);
+  }
+  // get time of last edit (changeset application)
+  async getLastEdit() {
+    const revNum = this.getHeadRevisionNumber();
+    return await this.db.getSub(`pad:${this.id}:revs:${revNum}`, ["meta", "timestamp"]);
+  }
+  async getRevisionChangeset(revNum) {
+    return await this.db.getSub(`pad:${this.id}:revs:${revNum}`, ["changeset"]);
+  }
+  async getRevisionAuthor(revNum) {
+    return await this.db.getSub(`pad:${this.id}:revs:${revNum}`, ["meta", "author"]) ?? "";
+  }
+  async getRevisionDate(revNum) {
+    return await this.db.getSub(`pad:${this.id}:revs:${revNum}`, ["meta", "timestamp"]);
+  }
+  /**
+   * @param {number} revNum - Must be a key revision number (see `getKeyRevisionNumber`).
+   * @returns The attribute text stored at `revNum`.
+   */
+  async _getKeyRevisionAText(revNum) {
+    return await this.db.getSub(`pad:${this.id}:revs:${revNum}`, ["meta", "atext"]);
+  }
+  /**
+   * Returns all authors that worked on this pad
+   * @return {[String]} The id of authors who contributed to this pad
+   */
+  getAllAuthors() {
+    const authorIds = [];
+    for (const key in this.pool.numToAttrib) {
+      if (this.pool.numToAttrib[key][0] === "author" && this.pool.numToAttrib[key][1] !== "") {
+        authorIds.push(this.pool.numToAttrib[key][1]);
+      }
+    }
+    return authorIds;
+  }
+  async getInternalRevisionAText(targetRev) {
+    const keyRev = this.getKeyRevisionNumber(targetRev);
+    const headRev = this.getHeadRevisionNumber();
+    if (targetRev > headRev) targetRev = headRev;
+    const [keyAText, changesets] = await Promise.all([
+      this._getKeyRevisionAText(keyRev),
+      Promise.all(
+        Stream.range(keyRev + 1, targetRev + 1).map(this.getRevisionChangeset.bind(this))
+      )
+    ]);
+    const apool = this.apool();
+    let atext = keyAText;
+    for (const cs of changesets) atext = (0, import_Changeset.applyToAText)(cs, atext, apool);
+    return atext;
+  }
+  async getRevision(revNum) {
+    return await this.db.get(`pad:${this.id}:revs:${revNum}`);
+  }
+  async getAllAuthorColors() {
+    const authorIds = this.getAllAuthors();
+    const returnTable = {};
+    const colorPalette = authorManager.getColorPalette();
+    await Promise.all(
+      authorIds.map((authorId) => authorManager.getAuthorColorId(authorId).then((colorId) => {
+        returnTable[authorId] = colorPalette[colorId] || colorId;
+      }))
+    );
+    return returnTable;
+  }
+  getValidRevisionRange(startRev, endRev) {
+    startRev = parseInt(startRev, 10);
+    const head = this.getHeadRevisionNumber();
+    endRev = endRev ? parseInt(endRev, 10) : head;
+    if (isNaN(startRev) || startRev < 0 || startRev > head) {
+      startRev = null;
+    }
+    if (isNaN(endRev) || endRev < startRev) {
+      endRev = null;
+    } else if (endRev > head) {
+      endRev = head;
+    }
+    if (startRev != null && endRev != null) {
+      return { startRev, endRev };
+    }
+    return null;
+  }
+  getKeyRevisionNumber(revNum) {
+    return Math.floor(revNum / 100) * 100;
+  }
+  /**
+   * @returns {string} The pad's text.
+   */
+  text() {
+    return this.atext.text;
+  }
+  /**
+   * Splices text into the pad. If the result of the splice does not end with a newline, one will be
+   * automatically appended.
+   *
+   * @param {number} start - Location in pad text to start removing and inserting characters. Must
+   *     be a non-negative integer less than or equal to `this.text().length`.
+   * @param {number} ndel - Number of characters to remove starting at `start`. Must be a
+   *     non-negative integer less than or equal to `this.text().length - start`.
+   * @param {string} ins - New text to insert at `start` (after the `ndel` characters are deleted).
+   * @param {string} [authorId] - Author ID of the user making the change (if applicable).
+   */
+  async spliceText(start, ndel, ins, authorId = "") {
+    if (start < 0) throw new RangeError(`start index must be non-negative (is ${start})`);
+    if (ndel < 0) throw new RangeError(`characters to delete must be non-negative (is ${ndel})`);
+    const orig = this.text();
+    assert(orig.endsWith("\n"));
+    if (start + ndel > orig.length) throw new RangeError("start/delete past the end of the text");
+    ins = exports.cleanText(ins);
+    const willEndWithNewline = start + ndel < orig.length || // Keeping last char (which is guaranteed to be a newline).
+    ins.endsWith("\n") || !ins && start > 0 && orig[start - 1] === "\n";
+    if (!willEndWithNewline) ins += "\n";
+    if (ndel === 0 && ins.length === 0) return;
+    const effectiveAuthorId = ins.length > 0 && !authorId ? Pad.SYSTEM_AUTHOR_ID : authorId;
+    const attribs = effectiveAuthorId ? [["author", effectiveAuthorId]] : void 0;
+    const changeset = (0, import_Changeset.makeSplice)(orig, start, ndel, ins, attribs, this.pool);
+    await this.appendRevision(changeset, effectiveAuthorId);
+  }
+  /**
+   * Replaces the pad's text with new text.
+   *
+   * @param {string} newText - The pad's new text. If this string does not end with a newline, one
+   *     will be automatically appended.
+   * @param {string} [authorId] - The author ID of the user that initiated the change, if
+   *     applicable.
+   */
+  async setText(newText, authorId = "") {
+    await this.spliceText(0, this.text().length, newText, authorId);
+  }
+  /**
+   * Appends text to the pad.
+   *
+   * @param {string} newText - Text to insert just BEFORE the pad's existing terminating newline.
+   * @param {string} [authorId] - The author ID of the user that initiated the change, if
+   *     applicable.
+   */
+  async appendText(newText, authorId = "") {
+    await this.spliceText(this.text().length - 1, 0, newText, authorId);
+  }
+  /**
+   * Adds a chat message to the pad, including saving it to the database.
+   *
+   * @param {(ChatMessage|string)} msgOrText - Either a chat message object (recommended) or a
+   *     string containing the raw text of the user's chat message (deprecated).
+   * @param {?string} [authorId] - The user's author ID. Deprecated; use `msgOrText.authorId`
+   *     instead.
+   * @param {?number} [time] - Message timestamp (milliseconds since epoch). Deprecated; use
+   *     `msgOrText.time` instead.
+   */
+  async appendChatMessage(msgOrText, authorId = null, time = null) {
+    const msg = msgOrText instanceof import_ChatMessage.default ? msgOrText : new import_ChatMessage.default(msgOrText, authorId, time);
+    this.chatHead++;
+    await Promise.all([
+      // Don't save the display name in the database because the user can change it at any time. The
+      // `displayName` property will be populated with the current value when the message is read
+      // from the database.
+      this.db.set(`pad:${this.id}:chat:${this.chatHead}`, { ...msg, displayName: void 0 }),
+      this.saveToDatabase()
+    ]);
+  }
+  /**
+   * @param {number} entryNum - ID of the desired chat message.
+   * @returns {?ChatMessage}
+   */
+  async getChatMessage(entryNum) {
+    const entry = await this.db.get(`pad:${this.id}:chat:${entryNum}`);
+    if (entry == null) return null;
+    const message = import_ChatMessage.default.fromObject(entry);
+    message.displayName = await authorManager.getAuthorName(message.authorId);
+    return message;
+  }
+  /**
+   * @param {number} start - ID of the first desired chat message.
+   * @param {number} end - ID of the last desired chat message.
+   * @returns {ChatMessage[]} Any existing messages with IDs between `start` (inclusive) and `end`
+   *     (inclusive), in order. Note: `start` and `end` form a closed interval, not a half-open
+   *     interval as is typical in code.
+   */
+  async getChatMessages(start, end) {
+    const entries = await Promise.all(Stream.range(start, end + 1).map(this.getChatMessage.bind(this)));
+    return entries.filter((entry) => {
+      const pass = entry != null;
+      if (!pass) {
+        console.warn(`WARNING: Found broken chat entry in pad ${this.id}`);
+      }
+      return pass;
+    });
+  }
+  async init(text, authorId = "") {
+    const value = await this.db.get(`pad:${this.id}`);
+    if (value != null) {
+      Object.assign(this, value);
+      if ("pool" in value) this.pool = new import_AttributePool.default().fromJsonable(value.pool);
+    } else {
+      const usedDefaultContent = text == null;
+      if (usedDefaultContent) {
+        const context = { pad: this, authorId, type: "text", content: import_Settings.default.defaultPadText };
+        await hooks.aCallAll("padDefaultContent", context);
+        if (context.type !== "text") throw new Error(`unsupported content type: ${context.type}`);
+        text = exports.cleanText(context.content);
+      }
+      const attribAuthorId = (usedDefaultContent || !authorId) && text.length > 0 ? Pad.SYSTEM_AUTHOR_ID : authorId;
+      const firstAttribs = attribAuthorId ? [["author", attribAuthorId]] : void 0;
+      const revisionAuthorId = authorId || (text.length > 0 ? Pad.SYSTEM_AUTHOR_ID : "");
+      const firstChangeset = (0, import_Changeset.makeSplice)("\n", 0, 0, text, firstAttribs, this.pool);
+      await this.appendRevision(firstChangeset, revisionAuthorId);
+    }
+    this.padSettings = Pad.normalizePadSettings(this.padSettings);
+    await hooks.aCallAll("padLoad", { pad: this });
+  }
+  async copy(destinationID, force) {
+    if (!padManager.isValidPadId(destinationID)) {
+      throw new CustomError("destinationID is not a valid padId", "apierror");
+    }
+    await this.saveToDatabase();
+    const destGroupID = await this.checkIfGroupExistAndReturnIt(destinationID);
+    await this.removePadIfForceIsTrueAndAlreadyExist(destinationID, force);
+    const copyRecord = /* @__PURE__ */ __name(async (keySuffix) => {
+      const val = await this.db.get(`pad:${this.id}${keySuffix}`);
+      await db.set(`pad:${destinationID}${keySuffix}`, val);
+    }, "copyRecord");
+    const promises = (function* () {
+      yield copyRecord("");
+      yield* Stream.range(0, this.head + 1).map((i) => copyRecord(`:revs:${i}`));
+      yield* Stream.range(0, this.chatHead + 1).map((i) => copyRecord(`:chat:${i}`));
+      yield this.copyAuthorInfoToDestinationPad(destinationID);
+      if (destGroupID) yield db.setSub(`group:${destGroupID}`, ["pads", destinationID], 1);
+    }).call(this);
+    for (const p of new Stream(promises).batch(100).buffer(99)) await p;
+    const dstPad = await padManager.getPad(destinationID, null);
+    await hooks.aCallAll("padCopy", {
+      get originalPad() {
+        import_pad_utils.default.warnDeprecated("padCopy originalPad context property is deprecated; use srcPad instead");
+        return this.srcPad;
+      },
+      get destinationID() {
+        import_pad_utils.default.warnDeprecated(
+          "padCopy destinationID context property is deprecated; use dstPad.id instead"
+        );
+        return this.dstPad.id;
+      },
+      srcPad: this,
+      dstPad
+    });
+    return { padID: destinationID };
+  }
+  async checkIfGroupExistAndReturnIt(destinationID) {
+    let destGroupID = false;
+    if (destinationID.indexOf("$") >= 0) {
+      destGroupID = destinationID.split("$")[0];
+      const groupExists = await groupManager.doesGroupExist(destGroupID);
+      if (!groupExists) {
+        throw new CustomError("groupID does not exist for destinationID", "apierror");
+      }
+    }
+    return destGroupID;
+  }
+  async removePadIfForceIsTrueAndAlreadyExist(destinationID, force) {
+    const exists = await padManager.doesPadExist(destinationID);
+    if (typeof force === "string") {
+      force = force.toLowerCase() === "true";
+    } else {
+      force = !!force;
+    }
+    if (exists) {
+      if (!force) {
+        console.error("erroring out without force");
+        throw new CustomError("destinationID already exists", "apierror");
+      }
+      const pad = await padManager.getPad(destinationID);
+      await pad.remove();
+    }
+  }
+  async copyAuthorInfoToDestinationPad(destinationID) {
+    await Promise.all(this.getAllAuthors().map(
+      (authorID) => authorManager.addPad(authorID, destinationID)
+    ));
+  }
+  async copyPadWithoutHistory(destinationID, force, authorId = "") {
+    if (!padManager.isValidPadId(destinationID)) {
+      throw new CustomError("destinationID is not a valid padId", "apierror");
+    }
+    await this.saveToDatabase();
+    const destGroupID = await this.checkIfGroupExistAndReturnIt(destinationID);
+    await this.removePadIfForceIsTrueAndAlreadyExist(destinationID, force);
+    await this.copyAuthorInfoToDestinationPad(destinationID);
+    if (destGroupID) {
+      await db.setSub(`group:${destGroupID}`, ["pads", destinationID], 1);
+    }
+    const dstPad = await padManager.getPad(destinationID, "\n", authorId);
+    dstPad.pool = this.pool.clone();
+    const oldAText = this.atext;
+    const replayAuthorId = authorId || Pad.SYSTEM_AUTHOR_ID;
+    const assem = new import_SmartOpAssembler.SmartOpAssembler();
+    for (const op of (0, import_Changeset.opsFromAText)(oldAText)) {
+      if (op.opcode === "+") {
+        const map = import_AttributeMap.default.fromString(op.attribs, dstPad.pool);
+        if (!map.get("author")) {
+          map.set("author", replayAuthorId);
+          op.attribs = map.toString();
+        }
+      }
+      assem.append(op);
+    }
+    const oldLength = 2;
+    const dropExtraNewline = new import_Op.default("-");
+    dropExtraNewline.chars = 1;
+    dropExtraNewline.lines = 1;
+    assem.append(dropExtraNewline);
+    assem.endDocument();
+    const newLength = oldLength + assem.getLengthChange();
+    const newText = oldAText.text.slice(0, -1);
+    const changeset = (0, import_Changeset.pack)(oldLength, newLength, assem.toString(), newText);
+    await dstPad.appendRevision(changeset, authorId);
+    await hooks.aCallAll("padCopy", {
+      get originalPad() {
+        import_pad_utils.default.warnDeprecated("padCopy originalPad context property is deprecated; use srcPad instead");
+        return this.srcPad;
+      },
+      get destinationID() {
+        import_pad_utils.default.warnDeprecated(
+          "padCopy destinationID context property is deprecated; use dstPad.id instead"
+        );
+        return this.dstPad.id;
+      },
+      srcPad: this,
+      dstPad
+    });
+    return { padID: destinationID };
+  }
+  async remove() {
+    const padID = this.id;
+    const p = [];
+    padMessageHandler.kickSessionsFromPad(padID);
+    if (padID.indexOf("$") >= 0) {
+      const groupID = padID.substring(0, padID.indexOf("$"));
+      const group = await db.get(`group:${groupID}`);
+      delete group.pads[padID];
+      p.push(db.set(`group:${groupID}`, group));
+    }
+    p.push(import_ReadOnlyManager.default.getReadOnlyId(padID).then(async (readonlyID) => {
+      await db.remove(`readonly2pad:${readonlyID}`);
+    }));
+    p.push(db.remove(`pad2readonly:${padID}`));
+    p.push((0, import_async.timesLimit)(this.chatHead + 1, 500, async (i) => {
+      await this.db.remove(`pad:${this.id}:chat:${i}`);
+    }));
+    p.push((0, import_async.timesLimit)(this.head + 1, 500, async (i) => {
+      await this.db.remove(`pad:${this.id}:revs:${i}`);
+    }));
+    this.getAllAuthors().forEach((authorId) => {
+      p.push(authorManager.removePad(authorId, padID));
+    });
+    p.push(padManager.removePad(padID));
+    p.push(padDeletionManager.removeDeletionToken(padID));
+    p.push(hooks.aCallAll("padRemove", {
+      get padID() {
+        import_pad_utils.default.warnDeprecated("padRemove padID context property is deprecated; use pad.id instead");
+        return this.pad.id;
+      },
+      pad: this
+    }));
+    await Promise.all(p);
+  }
+  // set in db
+  async setPublicStatus(publicStatus) {
+    this.publicStatus = publicStatus;
+    await this.saveToDatabase();
+  }
+  // Returns the newly created saved revision, or undefined if this revision
+  // was already saved (so callers can broadcast only genuine additions).
+  async addSavedRevision(revNum, savedById, label) {
+    for (const i in this.savedRevisions) {
+      if (this.savedRevisions[i] && this.savedRevisions[i].revNum === revNum) {
+        return;
+      }
+    }
+    const savedRevision = {};
+    savedRevision.revNum = revNum;
+    savedRevision.savedById = savedById;
+    savedRevision.label = label || `Revision ${revNum}`;
+    savedRevision.timestamp = Date.now();
+    savedRevision.id = (0, import_randomstring.default)(10);
+    this.savedRevisions.push(savedRevision);
+    await this.saveToDatabase();
+    return savedRevision;
+  }
+  getSavedRevisions() {
+    return this.savedRevisions;
+  }
+  /**
+   * Scans `0..head` for revisions that are absent or unusable.
+   *
+   * `check()` already trips over these, but only as
+   * `assert(timestamp != null)` part-way through replaying the history --
+   * an assertion about a null timestamp, when what the operator needs to
+   * hear is "revision 600 is missing". This reports the gaps directly so
+   * callers can say something actionable instead. See #8134.
+   *
+   * Cheap relative to check(): it reads one sub-field per revision and
+   * replays nothing.
+   *
+   * @param limit Stop after this many gaps. A pad damaged by a failed
+   *     cleanup can be missing hundreds of revisions and the operator does
+   *     not need them all enumerated.
+   * @returns Ascending revision numbers with no usable stored record.
+   */
+  async findMissingRevisions(limit = 20) {
+    const missing = [];
+    const revs = Stream.range(0, this.getHeadRevisionNumber() + 1).map(async (r) => [r, await this.getRevisionDate(r)]).batch(100).buffer(99);
+    for await (const [r, timestamp] of revs) {
+      if (timestamp == null) {
+        missing.push(r);
+        if (missing.length >= limit) break;
+      }
+    }
+    return missing;
+  }
+  /**
+   * Asserts that all pad data is consistent. Throws if inconsistent.
+   */
+  async check() {
+    assert(this.id != null);
+    assert.equal(typeof this.id, "string");
+    const head = this.getHeadRevisionNumber();
+    assert(head != null);
+    assert(Number.isInteger(head));
+    assert(head >= -1);
+    const savedRevisionsList = this.getSavedRevisionsList();
+    assert(Array.isArray(savedRevisionsList));
+    assert.equal(this.getSavedRevisionsNumber(), savedRevisionsList.length);
+    let prevSavedRev = null;
+    for (const rev of savedRevisionsList) {
+      assert(rev != null);
+      assert(Number.isInteger(rev));
+      assert(rev >= 0);
+      assert(rev <= head);
+      assert(prevSavedRev == null || rev > prevSavedRev);
+      prevSavedRev = rev;
+    }
+    const savedRevisions = this.getSavedRevisions();
+    assert(Array.isArray(savedRevisions));
+    assert.equal(savedRevisions.length, savedRevisionsList.length);
+    const savedRevisionsIds = /* @__PURE__ */ new Set();
+    for (const savedRev of savedRevisions) {
+      assert(savedRev != null);
+      assert.equal(typeof savedRev, "object");
+      assert(savedRevisionsList.includes(savedRev.revNum));
+      assert(savedRev.id != null);
+      assert.equal(typeof savedRev.id, "string");
+      assert(!savedRevisionsIds.has(savedRev.id));
+      savedRevisionsIds.add(savedRev.id);
+    }
+    const pool = this.apool();
+    assert(pool instanceof import_AttributePool.default);
+    await pool.check();
+    const authorIds = /* @__PURE__ */ new Set();
+    pool.eachAttrib((k, v) => {
+      if (k === "author" && v) authorIds.add(v);
+    });
+    const revs = Stream.range(0, head + 1).map(async (r) => {
+      const isKeyRev = r === this.getKeyRevisionNumber(r);
+      try {
+        return await Promise.all([
+          r,
+          this.getRevisionChangeset(r),
+          this.getRevisionAuthor(r),
+          this.getRevisionDate(r),
+          isKeyRev,
+          isKeyRev ? this._getKeyRevisionAText(r) : null
+        ]);
+      } catch (err) {
+        throw addErrorContext(err, `(pad ${this.id} revision ${r})`);
+      }
+    }).batch(100).buffer(99);
+    let atext = (0, import_Changeset.makeAText)("\n");
+    for await (const [r, changeset, authorId, timestamp, isKeyRev, keyAText] of revs) {
+      try {
+        assert(authorId != null);
+        assert.equal(typeof authorId, "string");
+        if (authorId) authorIds.add(authorId);
+        assert(timestamp != null);
+        assert.equal(typeof timestamp, "number");
+        assert(timestamp > 0);
+        assert(changeset != null);
+        assert.equal(typeof changeset, "string");
+        (0, import_Changeset.checkRep)(changeset);
+        const unpacked = (0, import_Changeset.unpack)(changeset);
+        let text = atext.text;
+        for (const op of (0, import_Changeset.deserializeOps)(unpacked.ops)) {
+          if (["=", "-"].includes(op.opcode)) {
+            assert(text.length >= op.chars);
+            const consumed = text.slice(0, op.chars);
+            const nlines = (consumed.match(/\n/g) || []).length;
+            assert.equal(op.lines, nlines);
+            if (op.lines > 0) assert(consumed.endsWith("\n"));
+            text = text.slice(op.chars);
+          }
+          assert.equal(op.attribs, import_AttributeMap.default.fromString(op.attribs, pool).toString());
+        }
+        atext = (0, import_Changeset.applyToAText)(changeset, atext, pool);
+        if (isKeyRev) assert.deepEqual(keyAText, atext);
+      } catch (err) {
+        throw addErrorContext(err, `(pad ${this.id} revision ${r})`);
+      }
+    }
+    assert.equal(this.text(), atext.text);
+    assert.deepEqual(this.atext, atext);
+    assert.deepEqual(this.getAllAuthors().sort(), [...authorIds].sort());
+    assert(this.chatHead != null);
+    assert(Number.isInteger(this.chatHead));
+    assert(this.chatHead >= -1);
+    const chats = Stream.range(0, this.chatHead + 1).map(async (c) => {
+      try {
+        const msg = await this.getChatMessage(c);
+        assert(msg != null);
+        assert(msg instanceof import_ChatMessage.default);
+      } catch (err) {
+        throw addErrorContext(err, `(pad ${this.id} chat message ${c})`);
+      }
+    }).batch(100).buffer(99);
+    for (const p of chats) await p;
+    await hooks.aCallAll("padCheck", { pad: this });
+  }
+}
+exports.Pad = Pad;
