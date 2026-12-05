@@ -37,6 +37,10 @@ const eventFired = /* @__PURE__ */ __name(async (obj, event, cleanups = [], pred
     predicate = cleanups;
     cleanups = [];
   }
+  if (typeof obj?.addEventListener !== "function" || typeof obj?.removeEventListener !== "function") {
+    return new Promise(() => {
+    });
+  }
   await new Promise((resolve, reject) => {
     let cleanup;
     const successCb = /* @__PURE__ */ __name(() => {
