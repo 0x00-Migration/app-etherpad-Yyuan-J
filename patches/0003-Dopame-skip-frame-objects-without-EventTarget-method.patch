@@ -1,0 +1,31 @@
+From 47b04836f3fddfd13391052a51a13105cc703075 Mon Sep 17 00:00:00 2001
+From: Yyuan-J <364863334+Yyuan-J@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 11:02:43 +0800
+Subject: [PATCH] Dopame: skip frame objects without EventTarget methods while
+ waiting for the editor frame
+
+---
+ src/static/js/ace.ts | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/static/js/ace.ts b/src/static/js/ace.ts
+index 1fabb63..a35fde1 100644
+--- a/src/static/js/ace.ts
++++ b/src/static/js/ace.ts
+@@ -43,6 +43,13 @@ const eventFired = async (obj, event, cleanups = [], predicate = () => true) =>
+     predicate = cleanups;
+     cleanups = [];
+   }
++  // Dopame OS: a frame's contentWindow (or document) may be a stand-in object without
++  // the EventTarget methods. Such an object never fires, so leave it out of the race
++  // instead of throwing, and let the frame's other ready events decide.
++  if (typeof obj?.addEventListener !== 'function' ||
++      typeof obj?.removeEventListener !== 'function') {
++    return new Promise(() => {});
++  }
+   await new Promise((resolve, reject) => {
+     let cleanup;
+     const successCb = () => {
+-- 
+2.55.0.windows.3
+
